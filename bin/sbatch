@@ -71,10 +71,15 @@ def main():
             else:
                 params["_typed_gres_model"] = None
 
+        user = getpass.getuser()
+        db_path = os.environ.get("MSLURM_DB", os.path.join(BASE_DIR, "var", "mslurm.db"))
+        db = MiniSlurmDB(db_path)
+
         # Reconcile hardware constraints after CLI overrides!
         from mslurm_parser import reconcile_hardware_constraints
+        cluster_nodes = db.list_nodes()
         if params.get("constraint") and params.get("_typed_gres_model"):
-            reconcile_hardware_constraints(params["constraint"], params["_typed_gres_model"])
+            reconcile_hardware_constraints(params["constraint"], params["_typed_gres_model"], cluster_nodes)
             params["gres_model"] = params["_typed_gres_model"]
         elif params.get("constraint"):
             params["gres_model"] = params["constraint"]
@@ -82,10 +87,6 @@ def main():
             params["gres_model"] = params["_typed_gres_model"]
         else:
             params["gres_model"] = None
-
-        user = getpass.getuser()
-        db_path = os.path.join(BASE_DIR, "var", "mslurm.db")
-        db = MiniSlurmDB(db_path)
 
         job_id = db.submit_job(
             name=params["job_name"],
@@ -99,7 +100,8 @@ def main():
             script_content=content,
             stdout_path=params["stdout"],
             stderr_path=params["stderr"],
-            req_nodelist=params.get("nodelist")
+            req_nodelist=params.get("nodelist"),
+            req_constraint=params.get("constraint")
         )
 
         if args.parsable:

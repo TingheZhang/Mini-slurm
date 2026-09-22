@@ -37,6 +37,8 @@ def main():
         print(header)
         print("-" * len(header))
         has_any_gpus = False
+        import time
+        now = time.time()
         for n in nodes:
             name = n["name"]
             st = n["status"]
@@ -44,6 +46,15 @@ def main():
             telemetry = n.get("telemetry", {})
             busy_gpus = n.get("busy_gpus", [])
             ext_busy_gpus = n.get("ext_busy_gpus", [])
+            idle_gpus = n.get("idle_gpus", [])
+
+            telemetry_raw = n.get("gpu_telemetry")
+            telemetry_updated_at = n.get("telemetry_updated_at")
+            is_missing = (telemetry_raw is None or telemetry_updated_at is None)
+            is_stale = False
+            if not is_missing:
+                if (now - telemetry_updated_at > 60) or (telemetry_updated_at <= 1000):
+                    is_stale = True
 
             for g in gpus:
                 has_any_gpus = True
@@ -59,14 +70,26 @@ def main():
                     status_str = "ALLOCATED"
                     slurm_jid = t_info.get("slurm_job_id")
                     job_str = f"Job #{slurm_jid}" if slurm_jid else "Slurm Job"
-                elif gid in ext_busy_gpus or t_info.get("ext_busy"):
+                elif is_missing:
+                    status_str = "UNKNOWN"
+                    job_str = "-"
+                elif is_stale:
+                    status_str = "STALE"
+                    job_str = "-"
+                elif t_info.get("probe_failed") or t_info.get("status") == "UNKNOWN":
+                    status_str = "UNKNOWN"
+                    job_str = "-"
+                elif gid in ext_busy_gpus or t_info.get("ext_busy") or (isinstance(used_mb, (int, float)) and used_mb > 1000):
                     status_str = "EXT_BUSY"
                     job_str = "external"
-                else:
+                elif gid in idle_gpus or (t_info.get("status") == "IDLE" and isinstance(used_mb, (int, float)) and used_mb <= 1000):
                     status_str = "IDLE"
                     job_str = "-"
+                else:
+                    status_str = "UNKNOWN"
+                    job_str = "-"
 
-                if used_mb is not None and total_mb is not None:
+                if used_mb is not None and total_mb is not None and total_mb > 0:
                     vram_str = f"{format_mem(used_mb)} / {format_mem(total_mb)}"
                 else:
                     vram_str = "N/A"

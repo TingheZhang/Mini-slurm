@@ -244,7 +244,7 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
                     "util": 0,
                     "status": "UNKNOWN",
                     "slurm_job_id": slurm_jid,
-                    "ext_busy": True,
+                    "ext_busy": False,
                     "probe_failed": True
                 }
             db.update_node_telemetry(node_name, telemetry)

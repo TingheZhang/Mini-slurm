@@ -288,24 +288,20 @@ def parse_sbatch_script(script_path_or_content, is_content=False, default_chdir=
             # If we reached here, unrecognized option!
             raise ValueError(f"Unknown or unsupported #SBATCH directive: {tok}")
 
-    # Reconcile hardware constraints if both are specified in script
-    if params.get("constraint") and params.get("_typed_gres_model"):
-        reconcile_hardware_constraints(params["constraint"], params["_typed_gres_model"])
+    if params.get("_typed_gres_model"):
         params["gres_model"] = params["_typed_gres_model"]
     elif params.get("constraint"):
         params["gres_model"] = params["constraint"]
-    elif params.get("_typed_gres_model"):
-        params["gres_model"] = params["_typed_gres_model"]
     else:
         params["gres_model"] = None
     return params, content
 
-def reconcile_hardware_constraints(constraint, gres_model):
+def reconcile_hardware_constraints(constraint, gres_model, cluster_nodes=None):
     """
     Reconciles -C/--constraint and --gres GPU model requirements.
-    If both are specified, they must be compatible (e.g. identical or alias matches).
-    Raises ValueError if they conflict.
-    Returns the unified model string or None.
+    If cluster_nodes is provided (list of node dicts from db.list_nodes() or nodes.json),
+    checks whether any node/GPU in cluster can satisfy both requirements.
+    If both are specified and no configured node satisfies both, raises ValueError.
     """
     if not constraint and not gres_model:
         return None
@@ -316,17 +312,60 @@ def reconcile_hardware_constraints(constraint, gres_model):
 
     c = constraint.lower().strip()
     g = gres_model.lower().strip()
-    ALIAS_GROUPS = [
-        {"a100", "a800", "a100-80gb", "a100-sxm4-80gb"},
-        {"rtx2080ti", "2080ti"},
-        {"rtx6000", "blackwell"}
-    ]
-    compatible = (c == g)
-    if not compatible:
-        for group in ALIAS_GROUPS:
-            if c in group and g in group:
+
+    if cluster_nodes is not None and len(cluster_nodes) > 0:
+        nodes_list = []
+        if isinstance(cluster_nodes, dict):
+            for k, v in cluster_nodes.items():
+                item = dict(v) if isinstance(v, dict) else {}
+                item.setdefault("name", k)
+                nodes_list.append(item)
+        elif isinstance(cluster_nodes, list):
+            nodes_list = cluster_nodes
+
+        compatible = False
+        for n in nodes_list:
+            node_name = n.get("name", "").lower().strip()
+            node_gpus = n.get("gpus", [])
+            node_matches_c = (c == node_name)
+            if not node_matches_c:
+                for gpu in node_gpus:
+                    m = gpu.get("model", "").lower().strip()
+                    aliases = [a.lower().strip() for a in gpu.get("aliases", [])] + [m]
+                    if c in aliases:
+                        node_matches_c = True
+                        break
+            if not node_matches_c:
+                continue
+
+            node_matches_g = (g == node_name)
+            if not node_matches_g:
+                for gpu in node_gpus:
+                    m = gpu.get("model", "").lower().strip()
+                    aliases = [a.lower().strip() for a in gpu.get("aliases", [])] + [m]
+                    if g in aliases:
+                        node_matches_g = True
+                        break
+            if not node_matches_g:
+                continue
+
+            # If node satisfies both, check whether any GPU satisfies g and (if c is a GPU requirement) c
+            gpu_satisfied = False
+            for gpu in node_gpus:
+                m = gpu.get("model", "").lower().strip()
+                aliases = [a.lower().strip() for a in gpu.get("aliases", [])] + [m]
+                if g in aliases:
+                    if c == node_name or c in aliases:
+                        gpu_satisfied = True
+                        break
+            if gpu_satisfied or (node_matches_c and node_matches_g):
                 compatible = True
                 break
-    if not compatible:
-        raise ValueError(f"Conflicting GPU model requirements: --constraint={c} vs --gres={g}")
-    return c
+
+        if not compatible:
+            raise ValueError(f"Conflicting GPU model requirements: --constraint={c} vs --gres={g}")
+        return g
+    else:
+        if c != g:
+            raise ValueError(f"Conflicting GPU model requirements: --constraint={c} vs --gres={g}")
+        return g

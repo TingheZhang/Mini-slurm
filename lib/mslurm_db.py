@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     req_gpus INTEGER DEFAULT 0 CHECK (req_gpus >= 0),
     gres_model TEXT,
     req_nodelist TEXT,
+    req_constraint TEXT,
     time_limit_sec INTEGER DEFAULT 0 CHECK (time_limit_sec >= 0),
     chdir TEXT,
     script_content TEXT,
@@ -144,6 +145,7 @@ class MiniSlurmDB:
                     req_gpus INTEGER DEFAULT 0 CHECK (req_gpus >= 0),
                     gres_model TEXT,
                     req_nodelist TEXT,
+                    req_constraint TEXT,
                     time_limit_sec INTEGER DEFAULT 0 CHECK (time_limit_sec >= 0),
                     chdir TEXT,
                     script_content TEXT,
@@ -172,6 +174,8 @@ class MiniSlurmDB:
             conn.execute("ALTER TABLE jobs ADD COLUMN dispatch_time REAL")
         if "req_nodelist" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN req_nodelist TEXT")
+        if "req_constraint" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN req_constraint TEXT")
 
         # 2. Ensure cpu_mem_allocations has CHECK constraints
         cma_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='cpu_mem_allocations'").fetchone()
@@ -253,7 +257,7 @@ class MiniSlurmDB:
 
     def submit_job(self, name, user, req_cpus, req_mem_mb, req_gpus, gres_model,
                    time_limit_sec, chdir, script_content, stdout_path, stderr_path,
-                   req_nodelist=None):
+                   req_nodelist=None, req_constraint=None):
         if req_cpus < 1:
             raise ValueError(f"req_cpus must be >= 1, got {req_cpus}")
         if req_mem_mb < 1:
@@ -277,18 +281,23 @@ class MiniSlurmDB:
                     if node not in known_nodes:
                         raise ValueError(f"Invalid node '{node}': not found in cluster nodes {sorted(list(known_nodes))}")
 
+        if req_constraint is not None:
+            req_constraint = req_constraint.strip()
+            if not req_constraint:
+                raise ValueError("Option --constraint/-C cannot be empty")
+
         now = time.time()
         with self.get_conn() as conn:
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO jobs (
                     name, user, status, req_cpus, req_mem_mb, req_gpus, gres_model,
-                    req_nodelist, time_limit_sec, chdir, script_content, stdout_path, stderr_path,
+                    req_nodelist, req_constraint, time_limit_sec, chdir, script_content, stdout_path, stderr_path,
                     submit_time
-                ) VALUES (?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 name, user, req_cpus, req_mem_mb, req_gpus, gres_model,
-                req_nodelist, time_limit_sec, chdir, script_content, stdout_path, stderr_path, now
+                req_nodelist, req_constraint, time_limit_sec, chdir, script_content, stdout_path, stderr_path, now
             ))
             job_id = cur.lastrowid
             return job_id
@@ -316,6 +325,7 @@ class MiniSlurmDB:
             req_gpus = job["req_gpus"]
             gres_model = job["gres_model"]
             req_nodelist = job["req_nodelist"] if "req_nodelist" in job.keys() else None
+            req_constraint = job["req_constraint"] if "req_constraint" in job.keys() else None
 
             # Only candidate nodes that are strictly UP
             nodes = cur.execute("SELECT * FROM nodes WHERE status = 'UP'").fetchall()
@@ -331,22 +341,39 @@ class MiniSlurmDB:
                     if node_name.lower().strip() not in allowed_nodes:
                         continue
 
-                # 2. Hardware / constraint filter: if gres_model / constraint specified,
+                # 2. Hardware / constraint filter: if req_constraint specified,
                 # node must match either directly by node_name or have matching GPU model / alias
-                if gres_model:
+                if req_constraint:
+                    req_c = req_constraint.lower().strip()
+                    node_matches_c = False
+                    if req_c == node_name.lower().strip():
+                        node_matches_c = True
+                    else:
+                        node_gpus = json.loads(node["gpu_info"]) if node["gpu_info"] else []
+                        for g in node_gpus:
+                            g_model = g.get("model", "").lower().strip()
+                            aliases = [a.lower().strip() for a in g.get("aliases", [])] + [g_model]
+                            if req_c in aliases:
+                                node_matches_c = True
+                                break
+                    if not node_matches_c:
+                        continue
+
+                # 3. Model filter (if gres_model specified and no req_constraint)
+                if gres_model and not req_constraint:
                     req_m = gres_model.lower().strip()
-                    node_matches_constraint = False
+                    node_matches_m = False
                     if req_m == node_name.lower().strip():
-                        node_matches_constraint = True
+                        node_matches_m = True
                     else:
                         node_gpus = json.loads(node["gpu_info"]) if node["gpu_info"] else []
                         for g in node_gpus:
                             g_model = g.get("model", "").lower().strip()
                             aliases = [a.lower().strip() for a in g.get("aliases", [])] + [g_model]
                             if req_m in aliases:
-                                node_matches_constraint = True
+                                node_matches_m = True
                                 break
-                    if not node_matches_constraint:
+                    if not node_matches_m:
                         continue
 
                 # Check current allocated CPU/RAM
@@ -363,19 +390,23 @@ class MiniSlurmDB:
                 allocated_gpu_ids = []
                 if req_gpus > 0:
                     node_gpus = json.loads(node["gpu_info"])
-                    # Filter by model if requested (support a100/a800 interchangeable matching)
                     eligible_gpus = []
                     for g in node_gpus:
                         g_model = g["model"].lower().strip()
                         aliases = [a.lower().strip() for a in g.get("aliases", [])] + [g_model]
-                        if not gres_model:
-                            eligible_gpus.append(g["id"])
-                        else:
+                        # Must match gres_model if requested
+                        if gres_model:
                             req_m = gres_model.lower().strip()
-                            # Exact match against model, configured aliases, or node_name
-                            matched = (req_m == g_model) or (req_m in aliases) or (req_m == node_name.lower().strip())
-                            if matched:
-                                eligible_gpus.append(g["id"])
+                            matched_m = (req_m == g_model) or (req_m in aliases) or (req_m == node_name.lower().strip())
+                            if not matched_m:
+                                continue
+                        # Must ALSO match req_constraint if specified (and req_constraint is not node_name)
+                        if req_constraint and req_constraint.lower().strip() != node_name.lower().strip():
+                            req_c = req_constraint.lower().strip()
+                            matched_c = (req_c == g_model) or (req_c in aliases)
+                            if not matched_c:
+                                continue
+                        eligible_gpus.append(g["id"])
                     
                     if len(eligible_gpus) < req_gpus:
                         continue
@@ -560,6 +591,7 @@ class MiniSlurmDB:
     def list_nodes(self):
         with self.get_conn() as conn:
             nodes = conn.execute("SELECT * FROM nodes ORDER BY name ASC").fetchall()
+            now = time.time()
             res = []
             for n in nodes:
                 d = dict(n)
@@ -571,25 +603,46 @@ class MiniSlurmDB:
                 d["busy_gpus"] = busy_gpus
 
                 # Parse real-time physical telemetry
+                telemetry_raw = d.get("gpu_telemetry")
+                telemetry_updated_at = d.get("telemetry_updated_at")
                 telemetry = {}
-                if d.get("gpu_telemetry"):
+                if telemetry_raw:
                     try:
-                        telemetry = json.loads(d["gpu_telemetry"])
+                        telemetry = json.loads(telemetry_raw)
+                        if not isinstance(telemetry, dict):
+                            telemetry = {}
                     except Exception:
                         telemetry = {}
                 d["telemetry"] = telemetry
 
+                is_telemetry_valid = True
+                if telemetry_raw is None or telemetry_updated_at is None:
+                    is_telemetry_valid = False
+                elif (now - telemetry_updated_at > 60) or (telemetry_updated_at <= 1000):
+                    is_telemetry_valid = False
+
                 ext_busy_gpus = []
+                idle_gpus = []
                 for g in d["gpus"]:
                     gid = g["id"]
+                    if gid in busy_gpus:
+                        continue
+                    if not is_telemetry_valid:
+                        continue
                     t_info = telemetry.get(str(gid)) or telemetry.get(gid)
-                    if t_info and gid not in busy_gpus:
-                        if t_info.get("ext_busy") or t_info.get("used_mb", 0) > 1000:
-                            ext_busy_gpus.append(gid)
-                d["ext_busy_gpus"] = ext_busy_gpus
+                    if not isinstance(t_info, dict):
+                        continue
+                    used_mb = t_info.get("used_mb")
+                    status = t_info.get("status")
+                    if t_info.get("probe_failed") or status == "UNKNOWN":
+                        continue
+                    if t_info.get("ext_busy") or (isinstance(used_mb, (int, float)) and used_mb > 1000):
+                        ext_busy_gpus.append(gid)
+                    elif status == "IDLE" and isinstance(used_mb, (int, float)) and used_mb <= 1000:
+                        idle_gpus.append(gid)
 
-                all_gpu_ids = [g["id"] for g in d["gpus"]]
-                d["idle_gpus"] = [gid for gid in all_gpu_ids if gid not in busy_gpus and gid not in ext_busy_gpus]
+                d["ext_busy_gpus"] = ext_busy_gpus
+                d["idle_gpus"] = idle_gpus
                 res.append(d)
             return res
 

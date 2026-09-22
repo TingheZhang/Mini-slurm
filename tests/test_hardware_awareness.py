@@ -37,6 +37,10 @@ def test_hardware_awareness():
             }
         }
         db.sync_nodes(cfg)
+        db.update_node_telemetry("node1", {
+            "0": {"used_mb": 0, "total_mb": 97887, "util": 0, "status": "IDLE"},
+            "1": {"used_mb": 0, "total_mb": 97887, "util": 0, "status": "IDLE"}
+        })
 
         # 1. Initially both GPUs are clean and idle
         nodes = db.list_nodes()
@@ -49,8 +53,8 @@ def test_hardware_awareness():
 
         # 2. Simulate physical telemetry: GPU 0 is externally busy (48GB used by another user), GPU 1 is idle (15MB)
         telemetry = {
-            "0": {"used_mb": 48000, "total_mb": 97887, "util": 85, "ext_busy": True},
-            "1": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False}
+            "0": {"used_mb": 48000, "total_mb": 97887, "util": 85, "ext_busy": True, "status": "EXT_BUSY"},
+            "1": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False, "status": "IDLE"}
         }
         db.update_node_telemetry("node1", telemetry)
 
@@ -84,8 +88,8 @@ def test_hardware_awareness():
 
         # 5. Simulate external user finishing on GPU 0 (VRAM drops to 15MB)
         telemetry_clean = {
-            "0": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False},
-            "1": {"used_mb": 1000, "total_mb": 97887, "util": 20, "ext_busy": False, "slurm_job_id": jid1}
+            "0": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False, "status": "IDLE"},
+            "1": {"used_mb": 1000, "total_mb": 97887, "util": 20, "ext_busy": False, "status": "ALLOCATED", "slurm_job_id": jid1}
         }
         db.update_node_telemetry("node1", telemetry_clean)
 
@@ -104,8 +108,8 @@ def test_hardware_awareness():
 
         # 7. Verify sinfo and sinfo -l CLI commands with telemetry
         telemetry_display = {
-            "0": {"used_mb": 48120, "total_mb": 97887, "util": 78, "ext_busy": True},
-            "1": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False}
+            "0": {"used_mb": 48120, "total_mb": 97887, "util": 78, "ext_busy": True, "status": "EXT_BUSY"},
+            "1": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False, "status": "IDLE"}
         }
         db.update_node_telemetry("node1", telemetry_display)
 
