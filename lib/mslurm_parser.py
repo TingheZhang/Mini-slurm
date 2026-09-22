@@ -129,6 +129,7 @@ def parse_sbatch_script(script_path_or_content, is_content=False, default_chdir=
         "mem_mb": 8192,
         "gpus": 0,
         "gres_model": None,
+        "_typed_gres_model": None,
         "constraint": None,
         "nodelist": None,
         "time_sec": 0,
@@ -204,7 +205,11 @@ def parse_sbatch_script(script_path_or_content, is_content=False, default_chdir=
                 g, model = parse_gres(val)
                 params["gpus"] = g
                 if model is not None:
-                    params["gres_model"] = model.lower()
+                    params["_typed_gres_model"] = model.lower().strip()
+                    params["gres_model"] = model.lower().strip()
+                else:
+                    params["_typed_gres_model"] = None
+                    params["gres_model"] = None
                 i = next_i
                 continue
 
@@ -283,7 +288,16 @@ def parse_sbatch_script(script_path_or_content, is_content=False, default_chdir=
             # If we reached here, unrecognized option!
             raise ValueError(f"Unknown or unsupported #SBATCH directive: {tok}")
 
-    params["gres_model"] = reconcile_hardware_constraints(params.get("constraint"), params.get("gres_model"))
+    # Reconcile hardware constraints if both are specified in script
+    if params.get("constraint") and params.get("_typed_gres_model"):
+        reconcile_hardware_constraints(params["constraint"], params["_typed_gres_model"])
+        params["gres_model"] = params["_typed_gres_model"]
+    elif params.get("constraint"):
+        params["gres_model"] = params["constraint"]
+    elif params.get("_typed_gres_model"):
+        params["gres_model"] = params["_typed_gres_model"]
+    else:
+        params["gres_model"] = None
     return params, content
 
 def reconcile_hardware_constraints(constraint, gres_model):

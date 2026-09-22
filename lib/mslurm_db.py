@@ -383,40 +383,42 @@ class MiniSlurmDB:
                     # Find which ones are currently free (both from Slurm allocations and external physical occupancy)
                     busy_gpus = [r[0] for r in cur.execute("SELECT gpu_id FROM gpu_allocations WHERE node_name = ?", (node_name,)).fetchall()]
                     
-                    # Telemetry validation & freshness check
+                    # Telemetry validation & freshness check (Fail-Closed)
                     node_dict = dict(node)
                     telemetry_raw = node_dict.get("gpu_telemetry")
                     telemetry_updated_at = node_dict.get("telemetry_updated_at")
 
-                    # Check staleness or historical sample
-                    is_telemetry_stale = False
-                    if telemetry_updated_at is not None:
-                        if (now - telemetry_updated_at > 60) or (telemetry_updated_at <= 1000):
-                            is_telemetry_stale = True
-
-                    # If telemetry is expired/stale, fail closed (cannot allocate GPU on this node)
-                    if is_telemetry_stale:
+                    # If telemetry is completely missing, unrecorded, or stale -> fail closed
+                    if telemetry_raw is None or telemetry_updated_at is None:
+                        continue
+                    if (now - telemetry_updated_at > 60) or (telemetry_updated_at <= 1000):
                         continue
 
-                    # Validate telemetry content if present
-                    unusable_gpus = set(busy_gpus)
-                    if telemetry_raw is not None:
-                        try:
-                            telemetry = json.loads(telemetry_raw)
-                            if not isinstance(telemetry, dict) or not telemetry:
-                                # Empty or malformed dictionary: invalid telemetry!
-                                continue
-                            for g in eligible_gpus:
-                                g_str = str(g)
-                                t_info = telemetry.get(g_str) or telemetry.get(g)
-                                if not t_info or not isinstance(t_info, dict):
-                                    # Missing entry for this GPU: unknown status!
-                                    unusable_gpus.add(g)
-                                elif t_info.get("status") == "UNKNOWN" or t_info.get("ext_busy") or t_info.get("used_mb", 0) > 1000:
-                                    unusable_gpus.add(g)
-                        except Exception:
-                            # Corrupted JSON: invalid telemetry!
+                    try:
+                        telemetry = json.loads(telemetry_raw)
+                        if not isinstance(telemetry, dict) or not telemetry:
                             continue
+                    except Exception:
+                        continue
+
+                    unusable_gpus = set(busy_gpus)
+                    for g in eligible_gpus:
+                        g_str = str(g)
+                        t_info = telemetry.get(g_str) if g_str in telemetry else telemetry.get(g)
+                        if not isinstance(t_info, dict):
+                            unusable_gpus.add(g)
+                            continue
+                        used_mb = t_info.get("used_mb")
+                        status = t_info.get("status")
+                        if (
+                            status in ("UNKNOWN", "ALLOCATED", "EXT_BUSY")
+                            or (status is not None and status != "IDLE")
+                            or not isinstance(used_mb, (int, float))
+                            or used_mb > 1000
+                            or t_info.get("ext_busy")
+                            or t_info.get("probe_failed")
+                        ):
+                            unusable_gpus.add(g)
 
                     free_gpus = [gid for gid in eligible_gpus if gid not in unusable_gpus]
                     if len(free_gpus) < req_gpus:

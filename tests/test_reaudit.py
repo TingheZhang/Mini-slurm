@@ -86,6 +86,7 @@ def setup(root, name):
     db = dbmod.MiniSlurmDB(str(root / name / 'audit.db'))
     db.sync_nodes({'test': {'cpus': 4, 'mem_mb': 4000,
                             'gpus': [{'id': 0, 'model': 'a100', 'aliases': ['a800']}]}})
+    db.update_node_telemetry('test', {'0': {'used_mb': 0, 'total_mb': 80000, 'util': 0, 'status': 'IDLE'}})
     return db
 
 def submit(db, model=None):

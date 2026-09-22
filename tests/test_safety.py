@@ -40,6 +40,8 @@ def setup(root, name, cpus=4, gpus=0):
     cfg = {'test': {'cpus': cpus, 'mem_mb': 4000,
                     'gpus': [{'id': i, 'model': 'test'} for i in range(gpus)]}}
     db.sync_nodes(cfg)
+    if gpus > 0:
+        db.update_node_telemetry('test', {str(i): {'used_mb': 0, 'total_mb': 24000, 'util': 0, 'status': 'IDLE'} for i in range(gpus)})
     return db, cfg
 
 def submit(db, cpus=2, mem=1000, gpus=0):

@@ -67,11 +67,21 @@ def main():
             g, m = parse_gres(args.gres)
             params["gpus"] = g
             if m:
-                params["gres_model"] = m.lower().strip()
+                params["_typed_gres_model"] = m.lower().strip()
+            else:
+                params["_typed_gres_model"] = None
 
         # Reconcile hardware constraints after CLI overrides!
         from mslurm_parser import reconcile_hardware_constraints
-        params["gres_model"] = reconcile_hardware_constraints(params.get("constraint"), params.get("gres_model"))
+        if params.get("constraint") and params.get("_typed_gres_model"):
+            reconcile_hardware_constraints(params["constraint"], params["_typed_gres_model"])
+            params["gres_model"] = params["_typed_gres_model"]
+        elif params.get("constraint"):
+            params["gres_model"] = params["constraint"]
+        elif params.get("_typed_gres_model"):
+            params["gres_model"] = params["_typed_gres_model"]
+        else:
+            params["gres_model"] = None
 
         user = getpass.getuser()
         db_path = os.path.join(BASE_DIR, "var", "mslurm.db")

@@ -123,7 +123,8 @@ class TestNodelistConstraint(unittest.TestCase):
             self.assertEqual(alloc4["node_name"], "174")
             db.finish_job(j4, "COMPLETED", 0)
 
-            # Test 5: GPU job with -w 176 --gres=gpu:1
+            # Test 5: GPU job with -w 176 --gres=gpu:1 (requires valid fresh telemetry)
+            db.update_node_telemetry("176", {"0": {"status": "IDLE", "used_mb": 0, "total_mb": 11000, "util": 0}})
             j5 = db.submit_job(
                 name="gpu_pin_176", user="test", req_cpus=4, req_mem_mb=8000,
                 req_gpus=1, gres_model=None, time_limit_sec=60, chdir="/mnt/share",
