@@ -128,6 +128,29 @@ def test_hardware_awareness():
         assert "47.0 GiB" in p_long.stdout or "48120" in p_long.stdout, f"Expected VRAM in sinfo -l: {p_long.stdout}"
         print("[PASS] sinfo -l detailed output correctly displays EXT_BUSY and VRAM usage", flush=True)
 
+        # 8. Adaptive & Configured VRAM threshold test:
+        # On a 96GB card (total_mb=97887), 2731MB baseline usage must be IDLE (under ~4894MB default or 5000MB configured)
+        telemetry_baseline = {
+            "0": {"used_mb": 2731, "total_mb": 97887, "util": 5, "ext_busy": False, "status": "IDLE"},
+            "1": {"used_mb": 1059, "total_mb": 97887, "util": 9, "ext_busy": False, "status": "IDLE"}
+        }
+        db.update_node_telemetry("node1", telemetry_baseline)
+        nodes_adaptive = db.list_nodes()
+        assert nodes_adaptive[0]["ext_busy_gpus"] == []
+        assert nodes_adaptive[0]["idle_gpus"] == [0, 1]
+
+        # Verify job can allocate GPU with 2731MB baseline
+        jid3 = db.submit_job(
+            name="job3_adaptive", user="user1", req_cpus=2, req_mem_mb=4000, req_gpus=1,
+            gres_model="rtx6000", time_limit_sec=60, chdir="/tmp", script_content="exit 0",
+            stdout_path=None, stderr_path=None
+        )
+        alloc3 = db.try_allocate_job(jid3)
+        assert alloc3 is not None, "Job 3 should allocate on GPU 0 with 2731MB baseline usage"
+        assert alloc3["allocated_gpus"] == [0]
+        db.finish_job(jid3, "COMPLETED", 0)
+        print("[PASS] Adaptive threshold correctly recognizes baseline VRAM as idle and allocates", flush=True)
+
         # Force garbage collection on Windows to release SQLite handles
         del db
         import gc

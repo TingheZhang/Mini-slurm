@@ -36,6 +36,7 @@
         {"id": 2, "model": "rtx6000", "aliases": ["rtx6000", "blackwell"]},
         {"id": 3, "model": "rtx6000", "aliases": ["rtx6000", "blackwell"]}
       ],
+      "gpu_busy_threshold_mb": 5000,
       "enabled": true
     },
     "gpu-node-2080ti": {

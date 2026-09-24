@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     status TEXT DEFAULT 'UP',
     last_heartbeat REAL,
     gpu_telemetry TEXT,
-    telemetry_updated_at REAL
+    telemetry_updated_at REAL,
+    gpu_busy_threshold_mb INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -62,6 +63,19 @@ CREATE TABLE IF NOT EXISTS cpu_mem_allocations (
     allocated_mem_mb INTEGER DEFAULT 0 CHECK (allocated_mem_mb >= 0)
 );
 """
+
+def get_gpu_busy_threshold_mb(total_mb=None, configured_threshold=None):
+    """
+    Returns the effective VRAM busy threshold in MB.
+    If configured_threshold is explicitly given and > 0, returns it.
+    Otherwise, defaults dynamically to max(1000, int(total_mb * 0.05)) if total_mb is known and > 0,
+    or 1000 MB if total_mb is unknown/zero.
+    """
+    if configured_threshold is not None and isinstance(configured_threshold, (int, float)) and configured_threshold > 0:
+        return int(configured_threshold)
+    if total_mb is not None and isinstance(total_mb, (int, float)) and total_mb > 0:
+        return max(1000, int(total_mb * 0.05))
+    return 1000
 
 class MiniSlurmDB:
     def __init__(self, db_path="/home/lisy/mini-slurm/var/mslurm.db"):
@@ -191,12 +205,14 @@ class MiniSlurmDB:
             conn.execute("INSERT INTO cpu_mem_allocations (node_name, allocated_cpus, allocated_mem_mb) SELECT node_name, MAX(0, allocated_cpus), MAX(0, allocated_mem_mb) FROM _cma_old;")
             conn.execute("DROP TABLE _cma_old;")
 
-        # 3. Ensure nodes table has gpu_telemetry and telemetry_updated_at columns
+        # 3. Ensure nodes table has gpu_telemetry, telemetry_updated_at, and gpu_busy_threshold_mb columns
         node_cols = [r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()]
         if "gpu_telemetry" not in node_cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN gpu_telemetry TEXT")
         if "telemetry_updated_at" not in node_cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN telemetry_updated_at REAL")
+        if "gpu_busy_threshold_mb" not in node_cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN gpu_busy_threshold_mb INTEGER")
 
     def update_node_telemetry(self, node_name, telemetry_dict):
         """Updates real-time physical GPU telemetry for a node."""
@@ -221,9 +237,10 @@ class MiniSlurmDB:
                 is_enabled = cfg.get("enabled", True)
                 st = "UP" if is_enabled else "DRAIN"
                 gpus = cfg.get("gpus", [])
+                threshold_mb = cfg.get("gpu_busy_threshold_mb")
                 conn.execute("""
-                    INSERT INTO nodes (name, ssh_target, python_bin, total_cpus, total_mem_mb, gpu_count, gpu_info, status, last_heartbeat)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO nodes (name, ssh_target, python_bin, total_cpus, total_mem_mb, gpu_count, gpu_info, status, last_heartbeat, gpu_busy_threshold_mb)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(name) DO UPDATE SET
                         ssh_target=excluded.ssh_target,
                         python_bin=excluded.python_bin,
@@ -231,7 +248,8 @@ class MiniSlurmDB:
                         total_mem_mb=excluded.total_mem_mb,
                         gpu_count=excluded.gpu_count,
                         gpu_info=excluded.gpu_info,
-                        status=excluded.status
+                        status=excluded.status,
+                        gpu_busy_threshold_mb=excluded.gpu_busy_threshold_mb
                 """, (
                     name,
                     cfg.get("ssh_target", name),
@@ -241,7 +259,8 @@ class MiniSlurmDB:
                     len(gpus),
                     json.dumps(gpus),
                     st,
-                    time.time()
+                    time.time(),
+                    threshold_mb
                 ))
                 conn.execute("""
                     INSERT INTO cpu_mem_allocations (node_name, allocated_cpus, allocated_mem_mb)
@@ -440,12 +459,15 @@ class MiniSlurmDB:
                             unusable_gpus.add(g)
                             continue
                         used_mb = t_info.get("used_mb")
+                        total_mb = t_info.get("total_mb")
                         status = t_info.get("status")
+                        node_thresh = node["gpu_busy_threshold_mb"] if "gpu_busy_threshold_mb" in node.keys() else None
+                        threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh)
                         if (
                             status in ("UNKNOWN", "ALLOCATED", "EXT_BUSY")
                             or (status is not None and status != "IDLE")
                             or not isinstance(used_mb, (int, float))
-                            or used_mb > 1000
+                            or used_mb > threshold
                             or t_info.get("ext_busy")
                             or t_info.get("probe_failed")
                         ):
@@ -633,12 +655,17 @@ class MiniSlurmDB:
                     if not isinstance(t_info, dict):
                         continue
                     used_mb = t_info.get("used_mb")
+                    total_mb = t_info.get("total_mb")
                     status = t_info.get("status")
                     if t_info.get("probe_failed") or status == "UNKNOWN":
                         continue
-                    if t_info.get("ext_busy") or (isinstance(used_mb, (int, float)) and used_mb > 1000):
+                    
+                    node_thresh = d.get("gpu_busy_threshold_mb")
+                    threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh)
+                    
+                    if t_info.get("ext_busy") or (isinstance(used_mb, (int, float)) and used_mb > threshold):
                         ext_busy_gpus.append(gid)
-                    elif status == "IDLE" and isinstance(used_mb, (int, float)) and used_mb <= 1000:
+                    elif status == "IDLE" and isinstance(used_mb, (int, float)) and used_mb <= threshold:
                         idle_gpus.append(gid)
 
                 d["ext_busy_gpus"] = ext_busy_gpus

@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE_DIR, "lib"))
 
-from mslurm_db import MiniSlurmDB
+from mslurm_db import MiniSlurmDB, get_gpu_busy_threshold_mb
 
 logging.basicConfig(
     level=logging.INFO,
@@ -249,15 +249,23 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
                 }
             db.update_node_telemetry(node_name, telemetry)
         else:
+            node_cfg = cfg.get(node_name, {})
+            node_thresh = node_cfg.get("gpu_busy_threshold_mb")
             for gid_str, info in telemetry.items():
                 gid = int(gid_str)
                 slurm_jid = slurm_gpu_map.get((node_name, gid))
                 info["probe_failed"] = False
+                
+                total_mb = info.get("total_mb", 0)
+                used_mb = info.get("used_mb", 0)
+                threshold = get_gpu_busy_threshold_mb(total_mb, node_thresh)
+                info["threshold_mb"] = threshold
+
                 if slurm_jid is not None:
                     info["status"] = "ALLOCATED"
                     info["slurm_job_id"] = slurm_jid
                     info["ext_busy"] = False
-                elif info.get("used_mb", 0) > 1000:
+                elif isinstance(used_mb, (int, float)) and used_mb > threshold:
                     info["status"] = "EXT_BUSY"
                     info["slurm_job_id"] = None
                     info["ext_busy"] = True
