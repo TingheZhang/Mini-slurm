@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     last_heartbeat REAL,
     gpu_telemetry TEXT,
     telemetry_updated_at REAL,
-    gpu_busy_threshold_mb INTEGER
+    gpu_busy_threshold_mb INTEGER,
+    gpu_busy_threshold_ratio REAL
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -64,17 +65,26 @@ CREATE TABLE IF NOT EXISTS cpu_mem_allocations (
 );
 """
 
-def get_gpu_busy_threshold_mb(total_mb=None, configured_threshold=None):
+def get_gpu_busy_threshold_mb(total_mb=None, configured_threshold=None, configured_ratio=None):
     """
     Returns the effective VRAM busy threshold in MB.
-    If configured_threshold is explicitly given and > 0, returns it.
-    Otherwise, defaults dynamically to max(1000, int(total_mb * 0.05)) if total_mb is known and > 0,
-    or 1000 MB if total_mb is unknown/zero.
+    1. If configured_ratio is explicitly given (e.g. 0.8 or 80), calculates int(total_mb * ratio).
+    2. Else if configured_threshold (in MB) is explicitly given and > 0, returns int(configured_threshold).
+    3. Otherwise, defaults dynamically to 80% of total_mb (ratio=0.8), but at least 1000 MB.
+       If total_mb is unknown/zero, returns 1000 MB.
     """
+    if configured_ratio is not None and isinstance(configured_ratio, (int, float)) and configured_ratio > 0:
+        ratio = configured_ratio / 100.0 if configured_ratio > 1.0 else configured_ratio
+        if total_mb is not None and isinstance(total_mb, (int, float)) and total_mb > 0:
+            return max(1000, int(total_mb * ratio))
+
     if configured_threshold is not None and isinstance(configured_threshold, (int, float)) and configured_threshold > 0:
         return int(configured_threshold)
+
+    # Default: dynamic 80% of total VRAM
+    ratio = 0.8
     if total_mb is not None and isinstance(total_mb, (int, float)) and total_mb > 0:
-        return max(1000, int(total_mb * 0.05))
+        return max(1000, int(total_mb * ratio))
     return 1000
 
 class MiniSlurmDB:
@@ -205,7 +215,7 @@ class MiniSlurmDB:
             conn.execute("INSERT INTO cpu_mem_allocations (node_name, allocated_cpus, allocated_mem_mb) SELECT node_name, MAX(0, allocated_cpus), MAX(0, allocated_mem_mb) FROM _cma_old;")
             conn.execute("DROP TABLE _cma_old;")
 
-        # 3. Ensure nodes table has gpu_telemetry, telemetry_updated_at, and gpu_busy_threshold_mb columns
+        # 3. Ensure nodes table has gpu_telemetry, telemetry_updated_at, gpu_busy_threshold_mb, and gpu_busy_threshold_ratio columns
         node_cols = [r[1] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()]
         if "gpu_telemetry" not in node_cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN gpu_telemetry TEXT")
@@ -213,6 +223,8 @@ class MiniSlurmDB:
             conn.execute("ALTER TABLE nodes ADD COLUMN telemetry_updated_at REAL")
         if "gpu_busy_threshold_mb" not in node_cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN gpu_busy_threshold_mb INTEGER")
+        if "gpu_busy_threshold_ratio" not in node_cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN gpu_busy_threshold_ratio REAL")
 
     def update_node_telemetry(self, node_name, telemetry_dict):
         """Updates real-time physical GPU telemetry for a node."""
@@ -238,9 +250,10 @@ class MiniSlurmDB:
                 st = "UP" if is_enabled else "DRAIN"
                 gpus = cfg.get("gpus", [])
                 threshold_mb = cfg.get("gpu_busy_threshold_mb")
+                threshold_ratio = cfg.get("gpu_busy_threshold_ratio")
                 conn.execute("""
-                    INSERT INTO nodes (name, ssh_target, python_bin, total_cpus, total_mem_mb, gpu_count, gpu_info, status, last_heartbeat, gpu_busy_threshold_mb)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO nodes (name, ssh_target, python_bin, total_cpus, total_mem_mb, gpu_count, gpu_info, status, last_heartbeat, gpu_busy_threshold_mb, gpu_busy_threshold_ratio)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(name) DO UPDATE SET
                         ssh_target=excluded.ssh_target,
                         python_bin=excluded.python_bin,
@@ -249,7 +262,8 @@ class MiniSlurmDB:
                         gpu_count=excluded.gpu_count,
                         gpu_info=excluded.gpu_info,
                         status=excluded.status,
-                        gpu_busy_threshold_mb=excluded.gpu_busy_threshold_mb
+                        gpu_busy_threshold_mb=excluded.gpu_busy_threshold_mb,
+                        gpu_busy_threshold_ratio=excluded.gpu_busy_threshold_ratio
                 """, (
                     name,
                     cfg.get("ssh_target", name),
@@ -260,7 +274,8 @@ class MiniSlurmDB:
                     json.dumps(gpus),
                     st,
                     time.time(),
-                    threshold_mb
+                    threshold_mb,
+                    threshold_ratio
                 ))
                 conn.execute("""
                     INSERT INTO cpu_mem_allocations (node_name, allocated_cpus, allocated_mem_mb)
@@ -462,7 +477,8 @@ class MiniSlurmDB:
                         total_mb = t_info.get("total_mb")
                         status = t_info.get("status")
                         node_thresh = node["gpu_busy_threshold_mb"] if "gpu_busy_threshold_mb" in node.keys() else None
-                        threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh)
+                        node_ratio = node["gpu_busy_threshold_ratio"] if "gpu_busy_threshold_ratio" in node.keys() else None
+                        threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh, node_ratio)
                         if (
                             status in ("UNKNOWN", "ALLOCATED", "EXT_BUSY")
                             or (status is not None and status != "IDLE")
@@ -661,7 +677,8 @@ class MiniSlurmDB:
                         continue
                     
                     node_thresh = d.get("gpu_busy_threshold_mb")
-                    threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh)
+                    node_ratio = d.get("gpu_busy_threshold_ratio")
+                    threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh, node_ratio)
                     
                     if t_info.get("ext_busy") or (isinstance(used_mb, (int, float)) and used_mb > threshold):
                         ext_busy_gpus.append(gid)

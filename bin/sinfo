@@ -67,7 +67,8 @@ def main():
                 util = t_info.get("util")
 
                 node_thresh = n.get("gpu_busy_threshold_mb")
-                threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh)
+                node_ratio = n.get("gpu_busy_threshold_ratio")
+                threshold = t_info.get("threshold_mb") or get_gpu_busy_threshold_mb(total_mb, node_thresh, node_ratio)
 
                 if gid in busy_gpus:
                     status_str = "ALLOCATED"

@@ -151,6 +151,29 @@ def test_hardware_awareness():
         db.finish_job(jid3, "COMPLETED", 0)
         print("[PASS] Adaptive threshold correctly recognizes baseline VRAM as idle and allocates", flush=True)
 
+        # 9. Dynamic 80% ratio test (32GB external usage on 96GB card):
+        # 32768 MB <= 80% of 97887 MB (78309 MB) -> recognized as IDLE
+        telemetry_32gb = {
+            "0": {"used_mb": 32768, "total_mb": 97887, "util": 10, "ext_busy": False, "status": "IDLE"},
+            "1": {"used_mb": 15, "total_mb": 97887, "util": 0, "ext_busy": False, "status": "IDLE"}
+        }
+        db.update_node_telemetry("node1", telemetry_32gb)
+        nodes_32gb = db.list_nodes()
+        assert nodes_32gb[0]["ext_busy_gpus"] == []
+        assert nodes_32gb[0]["idle_gpus"] == [0, 1]
+
+        # Verify job can allocate GPU with 32GB external usage under 80% threshold
+        jid4 = db.submit_job(
+            name="job4_32gb", user="user1", req_cpus=2, req_mem_mb=4000, req_gpus=1,
+            gres_model="rtx6000", time_limit_sec=60, chdir="/tmp", script_content="exit 0",
+            stdout_path=None, stderr_path=None
+        )
+        alloc4 = db.try_allocate_job(jid4)
+        assert alloc4 is not None, "Job 4 should allocate on GPU 0 with 32GB usage under 80% threshold"
+        assert alloc4["allocated_gpus"] == [0]
+        db.finish_job(jid4, "COMPLETED", 0)
+        print("[PASS] Dynamic 80% threshold correctly recognizes 32GB VRAM as idle and allocates", flush=True)
+
         # Force garbage collection on Windows to release SQLite handles
         del db
         import gc

@@ -251,6 +251,7 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
         else:
             node_cfg = cfg.get(node_name, {})
             node_thresh = node_cfg.get("gpu_busy_threshold_mb")
+            node_ratio = node_cfg.get("gpu_busy_threshold_ratio")
             for gid_str, info in telemetry.items():
                 gid = int(gid_str)
                 slurm_jid = slurm_gpu_map.get((node_name, gid))
@@ -258,7 +259,7 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
                 
                 total_mb = info.get("total_mb", 0)
                 used_mb = info.get("used_mb", 0)
-                threshold = get_gpu_busy_threshold_mb(total_mb, node_thresh)
+                threshold = get_gpu_busy_threshold_mb(total_mb, node_thresh, node_ratio)
                 info["threshold_mb"] = threshold
 
                 if slurm_jid is not None:
