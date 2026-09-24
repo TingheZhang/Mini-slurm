@@ -154,6 +154,28 @@ def kill_remote_job(ssh_target, jid, sid=None, pgid=None):
     except Exception as e:
         logging.error(f"SSH kill exception for job {jid} on {ssh_target}: {e}")
 
+def load_job_status_file(jdir, status_file):
+    """
+    Safely reads .status.json from shared storage with NFS directory revalidation.
+    On NFS mounts with actimeo > 0 (e.g. actimeo=1800), checking os.path.exists()
+    prior to remote file creation causes the kernel to cache a negative dentry.
+    Calling os.scandir/os.listdir forces the NFS client to readdir, invalidating
+    any stale negative or positive dentries.
+    """
+    try:
+        if hasattr(os, "listdir") and hasattr(os, "path") and hasattr(os.path, "isdir") and os.path.isdir(jdir):
+            os.listdir(jdir)
+    except Exception:
+        pass
+
+    try:
+        if not os.path.exists(status_file):
+            return None
+        with open(status_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
 def probe_single_node_telemetry(ssh_target, timeout=5):
     """
     Probes remote node via nvidia-smi.
@@ -332,6 +354,9 @@ def main():
                 node_cfg = cfg.get(node_name, {})
                 ssh_target = node_cfg.get("ssh_target", node_name)
 
+                # Revalidate NFS directory cache and load status data
+                sdata = load_job_status_file(jdir, status_file)
+
                 # Handle cancellation if job is CANCEL_REQUESTED
                 if job["status"] == "CANCEL_REQUESTED":
                     # Ensure cancel file exists on shared storage
@@ -341,18 +366,12 @@ def main():
                             cf.write("CANCEL")
 
                     # If status file exists and shows terminal state, finalize
-                    if os.path.exists(status_file):
-                        try:
-                            with open(status_file, "r") as f:
-                                sdata = json.load(f)
-                            if sdata.get("status") in ("COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"):
-                                db.finish_job(jid, "CANCELLED", sdata.get("exit_code", 130), "Cancelled by user")
-                                logging.info(f"Job {jid} on {node_name} confirmed cancellation.")
-                                continue
-                        except Exception:
-                            pass
+                    if sdata and sdata.get("status") in ("COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"):
+                        db.finish_job(jid, "CANCELLED", sdata.get("exit_code", 130), "Cancelled by user")
+                        logging.info(f"Job {jid} on {node_name} confirmed cancellation.")
+                        continue
                     else:
-                        # [R5 FIX] CANCEL_REQUESTED without status file: reconcile with remote node
+                        # [R5 FIX] CANCEL_REQUESTED without terminal status: reconcile with remote node
                         if ssh_target:
                             probe = probe_remote_liveness(ssh_target, jid)
                             if probe == 0:
@@ -367,10 +386,8 @@ def main():
                                 # SSH unreachable (255): hold reservation and retry next tick
                                 logging.warning(f"Job {jid} CANCEL_REQUESTED: probe returned {probe} on {ssh_target}. Holding reservation.")
 
-                if os.path.exists(status_file):
+                if sdata:
                     try:
-                        with open(status_file, "r") as f:
-                            sdata = json.load(f)
                         cur_status = sdata.get("status")
                         
                         if job["status"] == "STARTING" and cur_status == "RUNNING":
@@ -401,6 +418,12 @@ def main():
                                 local_heartbeats[jid]["local_seen"] = now
                             elif probe == 1:
                                 # Remote process AND all session processes are confirmed DEAD (exit 1)
+                                fresh_sdata = load_job_status_file(jdir, status_file)
+                                if fresh_sdata and fresh_sdata.get("status") in ("COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"):
+                                    target_st = fresh_sdata.get("status")
+                                    db.finish_job(jid, target_st, fresh_sdata.get("exit_code"), fresh_sdata.get("error"))
+                                    logging.info(f"Job {jid} finished with status={target_st} exit_code={fresh_sdata.get('exit_code')}")
+                                    continue
                                 logging.warning(f"Job {jid} remote session/PID is confirmed dead without terminal status. Marking FAILED.")
                                 db.finish_job(jid, "FAILED", -1, "Remote process vanished without status")
                             else:
@@ -409,18 +432,38 @@ def main():
 
                     except Exception as e:
                         logging.error(f"Error reading status for job {jid}: {e}")
-                else:
-                    # [R1 FIX] Job has no status file yet. Measure timeout from DISPATCH time (not submit time!)
+
+                # Check startup timeout if job is still in STARTING state
+                if job["status"] == "STARTING":
                     disp_time = job.get("dispatch_time") or job.get("submit_time") or now
-                    if job["status"] == "STARTING" and (now - disp_time) > 60:
+                    if (now - disp_time) > 60:
                         # Before failing and releasing, probe remote node to confirm it isn't running!
                         if ssh_target:
                             probe = probe_remote_liveness(ssh_target, jid)
                             if probe == 0:
                                 logging.warning(f"Job {jid} on {node_name} startup timeout reached, but executor is confirmed running. Waiting for status.")
                             elif probe == 1:
+                                # Confirmed: no executor process is running on remote node.
+                                fresh_sdata = load_job_status_file(jdir, status_file)
+                                if fresh_sdata and fresh_sdata.get("status") in ("COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"):
+                                    target_st = fresh_sdata.get("status")
+                                    db.finish_job(jid, target_st, fresh_sdata.get("exit_code"), fresh_sdata.get("error"))
+                                    logging.info(f"Job {jid} completed before/during startup probe with status={target_st} exit_code={fresh_sdata.get('exit_code')}")
+                                    continue
+
+                                err_msg = "Failed to launch remote executor within 60s"
+                                exec_log = os.path.join(jdir, "executor.log")
+                                if os.path.exists(exec_log):
+                                    try:
+                                        with open(exec_log, "r", encoding="utf-8") as elf:
+                                            log_content = elf.read().strip()
+                                            if log_content:
+                                                err_msg += f": {log_content[-200:]}"
+                                    except Exception:
+                                        pass
+
                                 logging.error(f"Job {jid} failed to start on {node_name} within 60s (confirmed no process).")
-                                db.finish_job(jid, "FAILED", -1, "Failed to launch remote executor within 60s")
+                                db.finish_job(jid, "FAILED", -1, err_msg)
                             else:
                                 logging.error(f"Job {jid} on {node_name}: startup timeout probe returned {probe}. Resources preserved.")
                         else:
@@ -467,6 +510,42 @@ def main():
                 stderr_path = pjob["stderr_path"] or os.path.join(jdir, "slurm.err")
                 stdout_path = stdout_path.replace("%j", str(jid))
                 stderr_path = stderr_path.replace("%j", str(jid))
+
+                # Pre-create .status.json on shared storage from head node before SSH dispatch.
+                # This guarantees the head node's NFS client holds a positive dentry from day 0,
+                # preventing actimeo=1800 negative-dentry cache from blinding the scheduler.
+                init_status = {
+                    "job_id": jid,
+                    "status": "STARTING",
+                    "node_hostname": node_name,
+                    "pid": None,
+                    "pgid": None,
+                    "sid": None,
+                    "gpus": gpus_str,
+                    "cpus": cpus,
+                    "start_time": now,
+                    "last_heartbeat": now,
+                    "heartbeat_seq": 0,
+                    "exit_code": None,
+                    "error": None
+                }
+                status_file = os.path.join(jdir, ".status.json")
+                tmp_sf = status_file + ".tmp"
+                try:
+                    with open(tmp_sf, "w", encoding="utf-8") as sf:
+                        json.dump(init_status, sf, indent=2)
+                    try:
+                        if hasattr(os, "chmod"):
+                            os.chmod(tmp_sf, 0o664)
+                    except Exception:
+                        pass
+                    if hasattr(os, "replace"):
+                        os.replace(tmp_sf, status_file)
+                    else:
+                        with open(status_file, "w", encoding="utf-8") as sf:
+                            json.dump(init_status, sf, indent=2)
+                except Exception as e:
+                    logging.warning(f"Could not pre-create status file for job {jid}: {e}")
 
                 # Safe shell escaping for all arguments
                 escaped_script = shlex.quote(script_file)

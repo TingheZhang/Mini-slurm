@@ -123,6 +123,10 @@ def write_status(status_file, data):
     try:
         with open(tmp_file, "w") as f:
             json.dump(data, f, indent=2)
+        try:
+            os.chmod(tmp_file, 0o664)
+        except Exception:
+            pass
         os.replace(tmp_file, status_file)
     except Exception as e:
         sys.stderr.write(f"Error writing status file: {e}\n")
