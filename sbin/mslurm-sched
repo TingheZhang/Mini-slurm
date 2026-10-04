@@ -176,20 +176,38 @@ def load_job_status_file(jdir, status_file):
     except Exception:
         return None
 
-def probe_single_node_telemetry(ssh_target, timeout=5):
+def probe_single_node(target, has_gpus, timeout=5):
     """
-    Probes remote node via nvidia-smi.
-    Returns {gpu_id: {"used_mb": int, "total_mb": int, "util": int}} or None.
+    Probes remote node via SSH:
+    - If node has GPUs: queries nvidia-smi.
+    - If node has NO GPUs: tests reachability with 'true'.
+    Returns:
+        (is_reachable: bool, telemetry: dict or None)
     """
-    remote_cmd = "export PATH=/usr/local/cuda/bin:/usr/bin:/bin:$PATH; nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits"
+    if target in ("localhost", "127.0.0.1"):
+        return True, {}
+
+    if has_gpus:
+        remote_cmd = "export PATH=/usr/local/cuda/bin:/usr/bin:/bin:$PATH; nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits"
+    else:
+        remote_cmd = "true"
+
     cmd = [
         "ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout}",
-        ssh_target, remote_cmd
+        target, remote_cmd
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2)
         if res.returncode != 0:
-            return None
+            if res.returncode == 255:
+                # SSH transport failed (Connection timed out, host unreachable, connection refused)
+                return False, None
+            # SSH succeeded but command failed (e.g. nvidia-smi failed on node with driver issue)
+            return True, None
+
+        if not has_gpus:
+            return True, {}
+
         telemetry = {}
         for line in res.stdout.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
@@ -206,14 +224,14 @@ def probe_single_node_telemetry(ssh_target, timeout=5):
                     }
                 except (ValueError, IndexError):
                     continue
-        return telemetry
-    except Exception as e:
-        return None
+        return True, telemetry
+    except Exception:
+        return False, None
 
 def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
     """
-    Concurrently probes all UP nodes for physical GPU telemetry.
-    Updates DB with ext_busy and slurm_job_id flags.
+    Concurrently probes all UP nodes for physical GPU telemetry and reachability.
+    Updates DB with is_reachable, ext_busy, and slurm_job_id flags.
     """
     slurm_gpu_map = {}
     for job in active_jobs:
@@ -228,9 +246,10 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
 
     nodes_to_probe = {}
     for name, ncfg in cfg.items():
-        if ncfg.get("enabled", True) and ncfg.get("gpus"):
+        if ncfg.get("enabled", True):
             ssh_target = ncfg.get("ssh_target", name)
-            nodes_to_probe[name] = ssh_target
+            has_gpus = bool(ncfg.get("gpus"))
+            nodes_to_probe[name] = (ssh_target, has_gpus)
 
     if not nodes_to_probe:
         return
@@ -238,29 +257,28 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
     results = {}
     with ThreadPoolExecutor(max_workers=max(1, len(nodes_to_probe))) as executor:
         future_to_node = {
-            executor.submit(probe_single_node_telemetry, target, timeout): name
-            for name, target in nodes_to_probe.items()
+            executor.submit(probe_single_node, target, has_gpus, timeout): name
+            for name, (target, has_gpus) in nodes_to_probe.items()
         }
         for future in as_completed(future_to_node):
             node_name = future_to_node[future]
             try:
-                res = future.result()
-                if res is not None:
-                    results[node_name] = res
+                results[node_name] = future.result()
             except Exception:
-                pass
+                results[node_name] = (False, None)
 
-    for node_name in nodes_to_probe:
-        telemetry = results.get(node_name)
-        if telemetry is None:
+    for node_name, (ssh_target, has_gpus) in nodes_to_probe.items():
+        is_reachable, telemetry = results.get(node_name, (False, None))
+        node_cfg = cfg.get(node_name, {})
+        node_gpus = node_cfg.get("gpus", [])
+
+        if not is_reachable or telemetry is None:
             # Probe failed or timed out: fail closed!
-            # Mark all GPUs on node as UNKNOWN with probe_failed=True, used_mb=None, ext_busy=True
-            node_gpus = cfg.get(node_name, {}).get("gpus", [])
-            telemetry = {}
+            telemetry_dict = {}
             for g in node_gpus:
                 gid = g["id"]
                 slurm_jid = slurm_gpu_map.get((node_name, gid))
-                telemetry[str(gid)] = {
+                telemetry_dict[str(gid)] = {
                     "used_mb": None,
                     "total_mb": 0,
                     "util": 0,
@@ -269,9 +287,8 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
                     "ext_busy": False,
                     "probe_failed": True
                 }
-            db.update_node_telemetry(node_name, telemetry)
+            db.update_node_telemetry(node_name, telemetry_dict, is_reachable=is_reachable)
         else:
-            node_cfg = cfg.get(node_name, {})
             node_thresh = node_cfg.get("gpu_busy_threshold_mb")
             node_ratio = node_cfg.get("gpu_busy_threshold_ratio")
             for gid_str, info in telemetry.items():
@@ -297,7 +314,7 @@ def refresh_cluster_telemetry(db, cfg, active_jobs, timeout=5):
                     info["slurm_job_id"] = None
                     info["ext_busy"] = False
 
-            db.update_node_telemetry(node_name, telemetry)
+            db.update_node_telemetry(node_name, telemetry, is_reachable=True)
 
 def main():
     # [R8 FIX] Single-instance lock

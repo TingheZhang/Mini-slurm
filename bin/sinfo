@@ -74,6 +74,9 @@ def main():
                     status_str = "ALLOCATED"
                     slurm_jid = t_info.get("slurm_job_id")
                     job_str = f"Job #{slurm_jid}" if slurm_jid else "Slurm Job"
+                elif st == "DOWN*" or n.get("is_reachable") == 0:
+                    status_str = "DOWN*"
+                    job_str = "-"
                 elif is_missing:
                     status_str = "UNKNOWN"
                     job_str = "-"

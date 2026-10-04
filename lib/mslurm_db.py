@@ -225,16 +225,26 @@ class MiniSlurmDB:
             conn.execute("ALTER TABLE nodes ADD COLUMN gpu_busy_threshold_mb INTEGER")
         if "gpu_busy_threshold_ratio" not in node_cols:
             conn.execute("ALTER TABLE nodes ADD COLUMN gpu_busy_threshold_ratio REAL")
+        if "is_reachable" not in node_cols:
+            conn.execute("ALTER TABLE nodes ADD COLUMN is_reachable INTEGER DEFAULT 1")
 
-    def update_node_telemetry(self, node_name, telemetry_dict):
-        """Updates real-time physical GPU telemetry for a node."""
+    def update_node_telemetry(self, node_name, telemetry_dict, is_reachable=True):
+        """Updates real-time physical GPU telemetry and reachability for a node."""
         now = time.time()
+        reach_val = 1 if is_reachable else 0
         with self.get_conn() as conn:
-            conn.execute("""
-                UPDATE nodes
-                SET gpu_telemetry = ?, telemetry_updated_at = ?
-                WHERE name = ?
-            """, (json.dumps(telemetry_dict), now, node_name))
+            if is_reachable:
+                conn.execute("""
+                    UPDATE nodes
+                    SET gpu_telemetry = ?, telemetry_updated_at = ?, last_heartbeat = ?, is_reachable = ?
+                    WHERE name = ?
+                """, (json.dumps(telemetry_dict), now, now, reach_val, node_name))
+            else:
+                conn.execute("""
+                    UPDATE nodes
+                    SET gpu_telemetry = ?, telemetry_updated_at = ?, is_reachable = ?
+                    WHERE name = ?
+                """, (json.dumps(telemetry_dict), now, reach_val, node_name))
 
     def sync_nodes(self, nodes_config):
         """
@@ -361,8 +371,8 @@ class MiniSlurmDB:
             req_nodelist = job["req_nodelist"] if "req_nodelist" in job.keys() else None
             req_constraint = job["req_constraint"] if "req_constraint" in job.keys() else None
 
-            # Only candidate nodes that are strictly UP
-            nodes = cur.execute("SELECT * FROM nodes WHERE status = 'UP'").fetchall()
+            # Only candidate nodes that are strictly UP and reachable
+            nodes = cur.execute("SELECT * FROM nodes WHERE status = 'UP' AND (is_reachable IS NULL OR is_reachable = 1)").fetchall()
             
             for node in nodes:
                 node_name = node["name"]
@@ -639,6 +649,21 @@ class MiniSlurmDB:
                 d["allocated_mem_mb"] = alloc["allocated_mem_mb"] if alloc else 0
                 busy_gpus = [r[0] for r in conn.execute("SELECT gpu_id FROM gpu_allocations WHERE node_name = ?", (d["name"],)).fetchall()]
                 d["busy_gpus"] = busy_gpus
+
+                # Dynamic node state computation
+                raw_st = d.get("status", "UP")
+                is_reach = d.get("is_reachable")
+                lh = d.get("last_heartbeat")
+                if raw_st == "DRAIN":
+                    d["status"] = "DRAIN"
+                elif is_reach == 0:
+                    d["status"] = "DOWN*"
+                elif is_reach == 1:
+                    d["status"] = "UP"
+                elif lh is not None and (now - lh > 60):
+                    d["status"] = "DOWN*"
+                else:
+                    d["status"] = raw_st
 
                 # Parse real-time physical telemetry
                 telemetry_raw = d.get("gpu_telemetry")
