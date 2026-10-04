@@ -179,18 +179,19 @@ def load_job_status_file(jdir, status_file):
 def probe_single_node(target, has_gpus, timeout=5):
     """
     Probes remote node via SSH:
-    - If node has GPUs: queries nvidia-smi.
-    - If node has NO GPUs: tests reachability with 'true'.
+    - If node has GPUs: queries nvidia-smi with a reachability sentinel.
+    - If node has NO GPUs: tests reachability with echo sentinel.
     Returns:
         (is_reachable: bool, telemetry: dict or None)
     """
     if target in ("localhost", "127.0.0.1"):
         return True, {}
 
+    sentinel = "___MSLURM_REACHABLE___"
     if has_gpus:
-        remote_cmd = "export PATH=/usr/local/cuda/bin:/usr/bin:/bin:$PATH; nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits"
+        remote_cmd = f"echo {sentinel}; export PATH=/usr/local/cuda/bin:/usr/bin:/bin:$PATH; nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits"
     else:
-        remote_cmd = "true"
+        remote_cmd = f"echo {sentinel}"
 
     cmd = [
         "ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout}",
@@ -198,18 +199,19 @@ def probe_single_node(target, has_gpus, timeout=5):
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2)
-        if res.returncode != 0:
-            if res.returncode == 255:
-                # SSH transport failed (Connection timed out, host unreachable, connection refused)
-                return False, None
-            # SSH succeeded but command failed (e.g. nvidia-smi failed on node with driver issue)
-            return True, None
+        # Check if SSH connection succeeded by checking for our sentinel in stdout
+        is_reachable = (sentinel in res.stdout)
+        if not is_reachable:
+            return False, None
 
         if not has_gpus:
             return True, {}
 
         telemetry = {}
         for line in res.stdout.strip().splitlines():
+            line = line.strip()
+            if not line or line == sentinel:
+                continue
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 4:
                 try:
@@ -224,6 +226,11 @@ def probe_single_node(target, has_gpus, timeout=5):
                     }
                 except (ValueError, IndexError):
                     continue
+
+        if not telemetry:
+            # Reached host, but nvidia-smi failed or returned no valid GPU telemetry
+            return True, None
+
         return True, telemetry
     except Exception:
         return False, None
