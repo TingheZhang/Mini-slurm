@@ -340,9 +340,10 @@ def main():
 
     db_path = os.path.join(BASE_DIR, "var", "mslurm.db")
     nodes_conf = os.path.join(BASE_DIR, "etc", "nodes.json")
-    backup_path = "/mnt/share/mini-slurm/backup/mslurm_backup.db"
-    shared_jobs_dir = "/mnt/share/mini-slurm/jobs"
-    executor_path = "/mnt/share/mini-slurm/libexec/mslurm-executor"
+    backup_path = "/mnt/Users/ZhangTinghe/share/mini-slurm/backup/mslurm_backup.db"
+    shared_jobs_dir = "/mnt/Users/ZhangTinghe/share/mini-slurm/jobs"
+    executor_path = "/mnt/Users/ZhangTinghe/share/mini-slurm/libexec/mslurm-executor"
+    local_executor_path = os.path.join(BASE_DIR, "libexec", "mslurm-executor")
 
     db = MiniSlurmDB(db_path)
     
@@ -578,9 +579,16 @@ def main():
                 escaped_stderr = shlex.quote(stderr_path)
                 escaped_gpus = shlex.quote(gpus_str)
                 escaped_exec_log = shlex.quote(os.path.join(jdir, "executor.log"))
+                escaped_shared_exec = shlex.quote(executor_path)
+                if ssh_target in ("localhost", "127.0.0.1"):
+                    fallback_exec_expr = shlex.quote(local_executor_path)
+                else:
+                    fallback_exec_expr = '"$HOME/.mini-slurm/mslurm-executor"'
 
                 remote_cmd = (
-                    f"nohup {python_bin} {executor_path} "
+                    f"EXEC={escaped_shared_exec}; "
+                    f"[ -r \"$EXEC\" ] && [ -s \"$EXEC\" ] || EXEC={fallback_exec_expr}; "
+                    f"nohup {python_bin} \"$EXEC\" "
                     f"--job-id {jid} "
                     f"--script {escaped_script} "
                     f"--chdir {escaped_chdir} "
